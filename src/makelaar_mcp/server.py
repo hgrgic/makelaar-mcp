@@ -2,19 +2,70 @@
 
 from __future__ import annotations
 
-from mcp.server.fastmcp import FastMCP
+import functools
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date
+
+import anyio.to_thread
 from funda import Funda
+from funda.listing import Listing
+from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("makelaar")
 _client = Funda()
+
+
+def _tool(fn: Callable) -> Callable:
+    """Register a blocking function as a tool that runs in a worker thread.
+
+    FastMCP calls sync tools directly on the event loop, so one slow funda.nl
+    request would stall every other request, health checks included.
+    """
+
+    @functools.wraps(fn)
+    async def run_in_thread(*args, **kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+
+    mcp.tool()(run_in_thread)
+    return fn
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
+_MAX_SEARCH_PHOTOS = 3
+_MAX_DETAIL_PHOTOS = 10
 
-def _photo_id_to_url(photo_id: int) -> str:
+# Chained calls (detail, then history, then compare) hit the same listings, so a
+# small cache saves most of the upstream requests. The lock also serialises
+# access to the client, whose HTTP session is not safe to share across threads.
+_CACHE_SIZE = 16
+_CACHE_TTL_SECONDS = 600
+_cache: OrderedDict[str, tuple[float, Listing]] = OrderedDict()
+_client_lock = threading.Lock()
+
+
+def _fetch_listing(listing_id: str | int) -> Listing:
+    """Return a listing from the cache or funda.nl. Caller holds _client_lock."""
+    key = str(listing_id).strip()
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < _CACHE_TTL_SECONDS:
+        _cache.move_to_end(key)
+        return hit[1]
+    listing = _client.listing(listing_id)
+    _cache[key] = (time.monotonic(), listing)
+    _cache.move_to_end(key)
+    while len(_cache) > _CACHE_SIZE:
+        _cache.popitem(last=False)
+    return listing
+
+
+def _photo_id_to_url(photo_id: int | str) -> str:
     """Convert a funda photo integer ID to a full CDN URL.
 
     e.g. 225504764 → https://cloud.funda.nl/valentina_media/225/504/764.jpg
@@ -23,58 +74,105 @@ def _photo_id_to_url(photo_id: int) -> str:
     return f"https://cloud.funda.nl/valentina_media/{s[0:3]}/{s[3:6]}/{s[6:9]}.jpg"
 
 
-def _trim_listing(listing) -> dict:
-    """Return a trimmed dict of key fields from a Listing object.
+def _photo_urls(listing: Listing) -> list[str]:
+    """Photo URLs; search results carry only photo IDs, details carry URLs."""
+    urls = []
+    for photo in listing.media.photos:
+        if photo.url:
+            urls.append(photo.url)
+        elif photo.id and photo.id.isdigit():
+            urls.append(_photo_id_to_url(photo.id))
+    return urls
 
-    Handles both search-result field names (global_id, detail_url, publish_date)
-    and full-detail field names (tiny_id, url, publication_date).
-    """
-    price = listing.get("price") or 0
-    area = listing.get("living_area") or 0
-    price_per_m2 = (price // area) if area else None
-    raw_photos = listing.get("photos") or []
-    photo_urls = listing.get("photo_urls") or [
-        _photo_id_to_url(p) for p in raw_photos if isinstance(p, int)
-    ]
-    first_photo_url = photo_urls[0] if photo_urls else None
-    detail_url = listing.get("url") or listing.get("detail_url") or ""
-    if detail_url and not detail_url.startswith("http"):
-        detail_url = "https://www.funda.nl" + detail_url
+
+def _price_per_m2(listing: Listing) -> int | None:
+    price, area = listing.price.amount, listing.living_area
+    return price // area if price and area else None
+
+
+def _trim_listing(listing: Listing) -> dict:
+    """Return the key fields of a search result."""
+    photo_urls = _photo_urls(listing)
     return {
-        "id": listing.get("tiny_id") or listing.get("global_id"),
-        "title": listing.get("title"),
-        "city": listing.get("city"),
-        "price": price,
-        "living_area": area,
-        "price_per_m2": price_per_m2,
-        "bedrooms": listing.get("bedrooms"),
-        "energy_label": listing.get("energy_label"),
-        "url": detail_url,
-        "publication_date": listing.get("publication_date")
-        or listing.get("publish_date"),
-        "first_photo_url": first_photo_url,
-        "photo_urls": photo_urls,
+        "id": listing.id,
+        "title": listing.title,
+        "city": listing.city,
+        "price": listing.price.amount,
+        "living_area": listing.living_area,
+        "price_per_m2": _price_per_m2(listing),
+        "bedrooms": listing.bedrooms,
+        "energy_label": listing.energy_label,
+        "status": listing.status,
+        "url": listing.url,
+        "publication_date": listing.publication_date,
+        "photo_urls": photo_urls[:_MAX_SEARCH_PHOTOS],
     }
 
 
-def _compare_row(listing) -> dict:
+def _detail(listing: Listing) -> dict:
+    """Return full details, without the raw payloads pyfunda keeps around."""
+    address, details = listing.address, listing.property_details
+    photo_urls = _photo_urls(listing)
+    data = {
+        "id": listing.id,
+        "tiny_id": listing.tiny_id,
+        "global_id": listing.global_id,
+        "title": listing.title,
+        "postcode": address.postcode,
+        "city": listing.city,
+        "neighbourhood": address.neighbourhood,
+        "province": address.province,
+        "offering_type": listing.offering_type,
+        "status": listing.status,
+        "price": listing.price.amount,
+        "price_formatted": listing.price.formatted,
+        "living_area": listing.living_area,
+        "plot_area": listing.plot_area,
+        "price_per_m2": _price_per_m2(listing),
+        "rooms": listing.rooms_count,
+        "bedrooms": listing.bedrooms,
+        "bathrooms": listing.rooms.bathrooms_description,
+        "floors": listing.rooms.floors_description,
+        "object_type": details.object_type,
+        "house_type": details.house_type,
+        "construction_type": details.construction_type,
+        "year_built": details.construction_year,
+        "energy_label": listing.energy_label,
+        "features": sorted(k for k, v in details.features.items() if v),
+        "coordinates": listing.location.coordinates,
+        "publication_date": listing.publication_date,
+        "url": listing.url,
+        "description": listing.description,
+        "characteristics": {
+            item.label: item.value
+            for section in listing.characteristics
+            for root in section.items
+            for item in root.walk()
+            if item.label and item.value not in (None, "")
+        },
+        "photo_count": len(photo_urls),
+        "photo_urls": photo_urls[:_MAX_DETAIL_PHOTOS],
+        "floorplan_urls": [f.url for f in listing.media.floorplans if f.url],
+    }
+    return {k: v for k, v in data.items() if v is not None}
+
+
+def _compare_row(listing: Listing) -> dict:
     """Return a comparison-focused dict from a Listing object."""
-    price = listing.get("price") or 0
-    area = listing.get("living_area") or 0
-    price_per_m2 = (price // area) if area else None
+    details = listing.property_details
     return {
-        "tiny_id": listing.get("tiny_id"),
-        "title": listing.get("title"),
-        "city": listing.get("city"),
-        "price": price,
-        "living_area": area,
-        "price_per_m2": price_per_m2,
-        "bedrooms": listing.get("bedrooms"),
-        "bathrooms": listing.get("bathrooms"),
-        "year_built": listing.get("year_built"),
-        "energy_label": listing.get("energy_label"),
-        "garden": listing.get("garden"),
-        "url": listing.get("url"),
+        "tiny_id": listing.tiny_id,
+        "title": listing.title,
+        "city": listing.city,
+        "price": listing.price.amount,
+        "living_area": listing.living_area,
+        "price_per_m2": _price_per_m2(listing),
+        "bedrooms": listing.bedrooms,
+        "bathrooms": listing.rooms.bathrooms_description,
+        "year_built": details.construction_year,
+        "energy_label": listing.energy_label,
+        "garden": details.features.get("has_garden"),
+        "url": listing.url,
     }
 
 
@@ -83,7 +181,7 @@ def _compare_row(listing) -> dict:
 # ---------------------------------------------------------------------------
 
 
-@mcp.tool()
+@_tool
 def search_listings(
     location: str | list[str],
     offering_type: str = "buy",
@@ -145,19 +243,20 @@ def search_listings(
             location = location.lower()
         else:
             location = [loc.lower() for loc in location]
-        results = _client.search_listing(
-            location=location,
-            offering_type=offering_type,
-            price_min=price_min,
-            price_max=price_max,
-            area_min=area_min,
-            area_max=area_max,
-            object_type=object_type,
-            energy_label=energy_label,
-            radius_km=radius_km,
-            sort=sort,
-            page=page,
-        )
+        with _client_lock:
+            results = _client.search(
+                location,
+                category=offering_type,
+                min_price=price_min,
+                max_price=price_max,
+                min_area=area_min,
+                max_area=area_max,
+                object_type=object_type,
+                energy_label=energy_label,
+                radius_km=radius_km,
+                sort=sort,
+                page=page,
+            )
         PAGE_SIZE = 15
         listings = [_trim_listing(r) for r in results]
         # Build search metadata so Claude can report exact parameters used
@@ -205,7 +304,7 @@ def search_listings(
         return [{"error": str(exc)}]
 
 
-@mcp.tool()
+@_tool
 def get_listing(listing_id: str | int) -> dict:
     """Fetch full details for a single funda.nl property listing.
 
@@ -225,26 +324,16 @@ def get_listing(listing_id: str | int) -> dict:
                     the full funda.nl URL (e.g. https://www.funda.nl/detail/...).
     """
     try:
-        listing = _client.get_listing(listing_id)
-        data = listing.to_dict()
-        # Add requested_id for traceability and normalize key fields
+        with _client_lock:
+            listing = _fetch_listing(listing_id)
+        data = _detail(listing)
         data["_requested_id"] = str(listing_id)
-        # Ensure consistent field names with search results
-        if "tiny_id" in data and "id" not in data:
-            data["id"] = data["tiny_id"]
-        elif "global_id" in data and "id" not in data:
-            data["id"] = data["global_id"]
-        # Ensure price_per_m2 is present
-        price = data.get("price") or 0
-        area = data.get("living_area") or 0
-        if "price_per_m2" not in data:
-            data["price_per_m2"] = (price // area) if area else None
         return data
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc), "_requested_id": str(listing_id)}
 
 
-@mcp.tool()
+@_tool
 def get_price_history(listing_id: str | int) -> list[dict]:
     """Fetch the historical price data for a funda.nl property.
 
@@ -261,8 +350,10 @@ def get_price_history(listing_id: str | int) -> list[dict]:
                     the full funda.nl URL.
     """
     try:
-        listing = _client.get_listing(listing_id)
-        history = _client.get_price_history(listing)
+        with _client_lock:
+            listing = _fetch_listing(listing_id)
+            changes = _client.price_history(listing).changes
+        history = [change.to_dict() for change in changes]
         if not history:
             return [
                 {
@@ -278,7 +369,7 @@ def get_price_history(listing_id: str | int) -> list[dict]:
         return [{"error": str(exc)}]
 
 
-@mcp.tool()
+@_tool
 def compare_listings(listing_ids: list[str | int]) -> list[dict]:
     """Fetch 2–10 funda.nl listings for side-by-side comparison.
 
@@ -291,30 +382,59 @@ def compare_listings(listing_ids: list[str | int]) -> list[dict]:
     Args:
         listing_ids: 2–10 listing IDs (tinyId/globalId integers or funda.nl URLs).
     """
+    if not 2 <= len(listing_ids) <= 10:
+        return [{"error": "Provide between 2 and 10 listing IDs."}]
     rows = []
     for lid in listing_ids:
         try:
-            listing = _client.get_listing(lid)
+            with _client_lock:
+                listing = _fetch_listing(lid)
             rows.append(_compare_row(listing))
         except Exception as exc:  # noqa: BLE001
             rows.append({"error": str(exc), "requested_id": lid})
     return rows
 
 
-# 2025 Dutch mortgage constants
-_NHG_LIMIT = 435_000
-_NHG_PREMIUM_RATE = 0.006
+@dataclass(frozen=True)
+class _Rules:
+    """Dutch housing rules that change every January."""
+
+    nhg_limit: int
+    nhg_premium_rate: float
+    first_bracket_limit: int  # box 1, below AOW age
+    first_bracket_rate: float
+    max_deduction_rate: float  # cap on mortgage interest deduction
+    starter_price_limit: int
+    investor_transfer_tax: float
+
+
+# Add a year here each December. 2027 is final: adopted 15 December 2026.
+_RULES = {
+    2026: _Rules(470_000, 0.004, 38_883, 0.3575, 0.3756, 555_000, 0.08),
+    2027: _Rules(500_000, 0.004, 39_337, 0.3584, 0.3802, 615_000, 0.07),
+}
+
+
+def _rules_for(year: int | None) -> tuple[int, _Rules]:
+    """Rules for a year, or the nearest known year when that one is missing."""
+    wanted = year or date.today().year
+    known = min(_RULES, key=lambda y: abs(y - wanted))
+    return known, _RULES[known]
+
+
+def _eur(amount: int) -> str:
+    return f"€{amount:,}".replace(",", ".")
+
+
 _NHG_INTEREST_DISCOUNT = 0.003  # ~0.3% lower rate
 _EIGENWONINGFORFAIT_RATE = 0.0035
-_TAX_DEDUCTION_RATE = 0.3697  # 2025 first bracket
-_STARTER_PRICE_LIMIT = 510_000
 _STARTER_AGE_MIN = 18
 _STARTER_AGE_MAX = 34
 _NIBUD_BASE_MULTIPLIER = 4.5
 _STUDENT_DEBT_FACTOR = 0.0045  # monthly reduction per € of original debt
 
 
-@mcp.tool()
+@_tool
 def calculate_dutch_mortgage(
     price: int,
     gross_annual_income: int,
@@ -326,6 +446,7 @@ def calculate_dutch_mortgage(
     buyer_age: int | None = None,
     student_debt: int = 0,
     woz_value: int | None = None,
+    tax_year: int | None = None,
 ) -> dict:
     """Calculate Dutch mortgage details for a property purchase.
 
@@ -355,8 +476,11 @@ def calculate_dutch_mortgage(
         buyer_age: Buyer's age (needed for starter exemption: 18-34).
         student_debt: Original student debt amount in € (reduces max mortgage).
         woz_value: WOZ value in € (defaults to price if not given).
+        tax_year: Year whose limits and rates apply (default: current year). Use
+                  the year of the notary transfer. Report rules_year if it differs.
     """
     try:
+        rules_year, rules = _rules_for(tax_year)
         woz = woz_value if woz_value is not None else price
         combined_income = gross_annual_income + (partner_income or 0)
 
@@ -373,10 +497,10 @@ def calculate_dutch_mortgage(
         loan_amount = price  # Dutch LTV = 100% of property value
 
         # --- NHG ---
-        nhg_eligible = loan_amount <= _NHG_LIMIT
+        nhg_eligible = loan_amount <= rules.nhg_limit
         rate = annual_interest_rate_pct / 100
         if nhg_eligible:
-            nhg_premium = round(loan_amount * _NHG_PREMIUM_RATE)
+            nhg_premium = round(loan_amount * rules.nhg_premium_rate)
             effective_rate = max(rate - _NHG_INTEREST_DISCOUNT, 0)
         else:
             nhg_premium = 0
@@ -417,8 +541,14 @@ def calculate_dutch_mortgage(
         annual_interest_yr1 = loan_amount * effective_rate
         eigenwoningforfait = woz * _EIGENWONINGFORFAIT_RATE
         taxable_benefit = annual_interest_yr1 - eigenwoningforfait
+        # Partners may allocate the deduction freely, so the higher income decides.
+        top_income = max(gross_annual_income, partner_income or 0)
+        if top_income > rules.first_bracket_limit:
+            deduction_rate = rules.max_deduction_rate
+        else:
+            deduction_rate = rules.first_bracket_rate
         if taxable_benefit > 0:
-            monthly_tax_benefit = taxable_benefit * _TAX_DEDUCTION_RATE / 12
+            monthly_tax_benefit = taxable_benefit * deduction_rate / 12
         else:
             monthly_tax_benefit = 0
 
@@ -429,7 +559,7 @@ def calculate_dutch_mortgage(
             is_first_time_buyer
             and buyer_age is not None
             and _STARTER_AGE_MIN <= buyer_age <= _STARTER_AGE_MAX
-            and price <= _STARTER_PRICE_LIMIT
+            and price <= rules.starter_price_limit
         )
         if starter_eligible:
             transfer_tax_rate = 0.0
@@ -461,7 +591,9 @@ def calculate_dutch_mortgage(
                 "buyer_age": buyer_age,
                 "student_debt": student_debt,
                 "woz_value": woz_value,
+                "tax_year": tax_year,
             },
+            "rules_year": rules_year,
             "property_price": price,
             "mortgage_type": mortgage_type,
             "loan_amount": loan_amount,
@@ -473,6 +605,7 @@ def calculate_dutch_mortgage(
             "nhg_premium": nhg_premium,
             # Payments (rounded to 2 decimal places for clean display)
             "gross_monthly_payment": round(gross_monthly_payment, 2),
+            "tax_deduction_rate": deduction_rate,
             "monthly_tax_benefit": round(monthly_tax_benefit, 2),
             "net_monthly_payment": round(net_monthly_payment, 2),
             # Totals
@@ -503,7 +636,7 @@ def calculate_dutch_mortgage(
         return {"error": str(exc)}
 
 
-@mcp.tool()
+@_tool
 def calculate_total_cost(
     purchase_price: int,
     is_first_time_buyer: bool = False,
@@ -512,6 +645,7 @@ def calculate_total_cost(
     use_nhg: bool = False,
     include_buyer_agent: bool = False,
     is_investor: bool = False,
+    tax_year: int | None = None,
 ) -> dict:
     """Calculate total additional costs (bijkomende kosten) for a Dutch property
     purchase. These costs must come from savings — you cannot borrow them.
@@ -530,9 +664,11 @@ def calculate_total_cost(
         mortgage_amount: Mortgage amount in € (defaults to 100% of purchase_price).
         use_nhg: Include NHG premium in costs?
         include_buyer_agent: Include buyer's agent (aankoopmakelaar) costs?
-        is_investor: Investment property? (10.4% transfer tax).
+        is_investor: Not your main residence? (8% transfer tax in 2026, 7% in 2027).
+        tax_year: Year of the notary transfer (default: current year).
     """
     try:
+        rules_year, rules = _rules_for(tax_year)
         mortgage = mortgage_amount if mortgage_amount is not None else purchase_price
 
         # --- Transfer tax ---
@@ -540,15 +676,18 @@ def calculate_total_cost(
             is_first_time_buyer
             and buyer_age is not None
             and _STARTER_AGE_MIN <= buyer_age <= _STARTER_AGE_MAX
-            and purchase_price <= _STARTER_PRICE_LIMIT
+            and purchase_price <= rules.starter_price_limit
             and not is_investor
         )
         if starter_eligible:
             tax_rate = 0.0
-            tax_note = "Startersvrijstelling: 0% (first-time buyer, age 18-34, price ≤ €510.000)"
+            tax_note = (
+                "Startersvrijstelling: 0% (first-time buyer, age 18-34, "
+                f"price ≤ {_eur(rules.starter_price_limit)})"
+            )
         elif is_investor:
-            tax_rate = 0.104
-            tax_note = "Investor rate: 10.4%"
+            tax_rate = rules.investor_transfer_tax
+            tax_note = f"Not a main residence: {tax_rate:.0%}"
         else:
             tax_rate = 0.02
             tax_note = "Primary residence: 2%"
@@ -604,8 +743,8 @@ def calculate_total_cost(
             costs.append(
                 {
                     "item": "NHG premium",
-                    "amount": round(mortgage * _NHG_PREMIUM_RATE),
-                    "note": f"0.6% of mortgage (€{mortgage:,})",
+                    "amount": round(mortgage * rules.nhg_premium_rate),
+                    "note": f"{rules.nhg_premium_rate:.1%} of mortgage ({_eur(mortgage)})",
                 }
             )
         if include_buyer_agent:
@@ -628,7 +767,9 @@ def calculate_total_cost(
                 "use_nhg": use_nhg,
                 "include_buyer_agent": include_buyer_agent,
                 "is_investor": is_investor,
+                "tax_year": tax_year,
             },
+            "rules_year": rules_year,
             "purchase_price": purchase_price,
             "costs": costs,
             "total_additional_costs": total_additional,
@@ -655,7 +796,9 @@ def main() -> None:
         elif arg.startswith("--host="):
             host = arg.split("=", 1)[1]
     if transport == "streamable-http":
-        mcp.run(transport="streamable-http", host=host, port=port)
+        from makelaar_mcp.http_server import serve
+
+        serve(mcp, host, port)
     else:
         mcp.run(transport="stdio")
 

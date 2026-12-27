@@ -14,16 +14,16 @@ Research compiled from: Reddit (r/Netherlands, r/NetherlandsHousing, r/Amsterdam
 
 - **Mortgage types:** Annuity vs linear (linear has decreasing payments, lower total interest)
 - **NHG (Nationale Hypotheek Garantie):**
-  - 2025 limit: €435,000 (€461,100 with energy renovation)
-  - Premium: 0.6% of mortgage (one-time, tax-deductible)
+  - 2026 limit: €470,000; 2027: €500,000 (€530,000 with energy renovation)
+  - Premium: 0.4% of mortgage (one-time, tax-deductible)
   - Interest discount: ~0.2-0.3% lower rate
 - **Hypotheekrenteaftrek (mortgage interest deduction):**
-  - Interest deductible at 36.97% (2025 first bracket rate)
+  - Interest deductible at 37.56% at most (2026), 38.02% (2027)
   - Minus eigenwoningforfait: 0.35% of WOZ value added as income
   - Net monthly benefit = `(annual_interest - WOZ × 0.0035) × 0.3697 / 12`
 - **Starter exemption (startersvrijstelling):**
-  - First-time buyer, age 18-34, property ≤ €510,000: 0% transfer tax
-  - Otherwise: 2% (primary residence) or 10.4% (investor)
+  - First-time buyer, age 18-34, property ≤ €555,000 (2026), €615,000 (2027): 0% transfer tax
+  - Otherwise: 2% (primary residence) or 8% (7% from 2027) (investor)
 - **NIBUD max mortgage:**
   - ~4.5x gross annual income at ~4% rate
   - 100% of partner income counts (since 2024)
@@ -49,11 +49,11 @@ NHG premium: mortgage × 0.006
 
 | Cost | Amount | Notes |
 |------|--------|-------|
-| Overdrachtsbelasting (transfer tax) | 0% / 2% / 10.4% | Depends on starter status, age, price, investor |
+| Overdrachtsbelasting (transfer tax) | 0% / 2% / 8% (7% from 2027) | Depends on starter status, age, price, investor |
 | Notariskosten | ~€1,500 – €2,500 | Transfer deed + mortgage deed |
 | Taxatiekosten (appraisal) | ~€400 – €800 | NWWI-validated, required by lender |
 | Hypotheekadviseur (mortgage advisor) | ~€1,500 – €3,500 | Standard in NL |
-| NHG premium | 0.6% of mortgage | If applicable |
+| NHG premium | 0.4% of mortgage | If applicable |
 | Bankgarantie | ~€250 – €750 | Or 10% deposit in escrow |
 | Kadaster registration | ~€150 | Land registry fee |
 | Makelaarskosten (buyer's agent) | ~1-2% of price | Optional |

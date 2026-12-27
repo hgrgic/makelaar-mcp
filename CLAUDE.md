@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-MCP server wrapping [pyfunda](https://pypi.org/project/pyfunda/) so Claude can be a house-hunting assistant for funda.nl. Built with FastMCP. Single-file server at `src/makelaar_mcp/server.py`.
+MCP server wrapping [pyfunda](https://pypi.org/project/pyfunda/) so Claude can be a house-hunting assistant for funda.nl. Built with FastMCP. Tools live in `src/makelaar_mcp/server.py`; remote HTTP serving in `src/makelaar_mcp/http_server.py`.
 
 ## Commands
 
 ```bash
 uv sync                                    # Install deps
-uv run pytest                              # Run all 34 unit tests
+uv run pytest                              # Run all unit tests
 uv run pytest tests/test_server.py::test_name -v  # Run single test
 uv run mcp dev src/makelaar_mcp/server.py     # Launch MCP Inspector (interactive)
 uv run python test_mcp_live.py --workers 10  # Live integration tests (sends prompts to claude CLI)
@@ -18,11 +18,13 @@ uv run python test_mcp_live.py --workers 10  # Live integration tests (sends pro
 
 ## Architecture
 
-**Single server file** (`src/makelaar_mcp/server.py`): All tools live here. No submodules.
+**`server.py`** holds all tools. **`http_server.py`** adds bearer auth, the Host allowlist and `/healthz` for `--transport=streamable-http`.
 
-- **Helpers** (`_trim_listing`, `_compare_row`, `_photo_id_to_url`): Transform pyfunda Listing objects into trimmed JSON-serializable dicts.
+**Register tools with `@_tool`, not `@mcp.tool()`**: it runs them in a worker thread so a slow funda.nl call cannot block the event loop. Hold `_client_lock` around every `_client` call.
+
+- **Helpers** (`_trim_listing`, `_detail`, `_compare_row`, `_photo_id_to_url`): Transform pyfunda Listing objects into trimmed JSON-serializable dicts.
 - **6 MCP tools**: `search_listings`, `get_listing`, `get_price_history`, `compare_listings`, `calculate_dutch_mortgage`, `calculate_total_cost`.
-- **Dutch mortgage constants** (module-level `_UPPER_CASE`): NHG limits, tax rates, NIBUD multipliers — all 2025 values. Update these when regulations change.
+- **Dutch mortgage constants** (`_RULES`, keyed by year): NHG limit and premium, tax rates, starter limit, investor transfer tax. Add a year each December.
 
 **Error handling pattern**: Every tool wraps its body in try/except and returns `{"error": str(exc)}` — tools never raise.
 
@@ -37,9 +39,9 @@ uv run python test_mcp_live.py --workers 10  # Live integration tests (sends pro
 
 - **100% LTV**: Dutch buyers can borrow 100% of property value (no down payment on the mortgage itself).
 - **Bijkomende kosten**: Additional costs (notary, appraisal, advisor, etc.) must come from savings — cannot be borrowed.
-- **NHG**: National mortgage guarantee. Limit €435k, premium 0.6%, interest discount ~0.3%.
-- **Hypotheekrenteaftrek**: Mortgage interest deduction at 36.97%, minus eigenwoningforfait (0.35% of WOZ).
-- **Startersvrijstelling**: 0% transfer tax for first-time buyers age 18-34 on properties ≤ €510k.
+- **NHG**: National mortgage guarantee. Limit €470k (2026), €500k (2027), premium 0.4%, interest discount ~0.3%.
+- **Hypotheekrenteaftrek**: Mortgage interest deduction at 37.56% (2026) or 38.02% (2027), or the first-bracket rate for lower incomes, minus eigenwoningforfait (0.35% of WOZ).
+- **Startersvrijstelling**: 0% transfer tax for first-time buyers age 18-34 on properties ≤ €555k (2026), €615k (2027).
 
 ## Feature Roadmap
 

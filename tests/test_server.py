@@ -1,29 +1,60 @@
-"""Tests for makelaar_mcp.server — written BEFORE implementation (TDD)."""
+"""Tests for makelaar_mcp.server."""
+
+import asyncio
+import threading
+from unittest.mock import patch
 
 import pytest
-from unittest.mock import patch
-from funda.listing import Listing
+from funda.listing import (
+    Address,
+    Areas,
+    Listing,
+    Media,
+    MediaItem,
+    Price,
+    PriceChange,
+    PriceHistory,
+    PropertyDetails,
+    Rooms,
+    Urls,
+)
 
 
-def make_listing(**kwargs):
+@pytest.fixture(autouse=True)
+def clear_listing_cache():
+    from makelaar_mcp.server import _cache
+
+    _cache.clear()
+
+
+def make_listing(
+    tiny_id="12345678",
+    global_id=None,
+    title="Teststraat 1",
+    price=400_000,
+    living_area=80,
+    photos=(),
+    url="https://www.funda.nl/detail/koop/amsterdam/huis-12345678/",
+    publication_date="2024-01-15",
+):
     """Helper: create a Listing with sensible defaults."""
-    defaults = {
-        "tiny_id": "12345678",
-        "title": "Teststraat 1",
-        "city": "Amsterdam",
-        "price": 400_000,
-        "living_area": 80,
-        "bedrooms": 3,
-        "bathrooms": 1,
-        "year_built": 2000,
-        "energy_label": "A",
-        "url": "https://www.funda.nl/detail/koop/amsterdam/huis-12345678/",
-        "publication_date": "2024-01-15",
-        "coordinates": [52.37, 4.89],
-        "garden": True,
-    }
-    defaults.update(kwargs)
-    return Listing(data=defaults)
+    return Listing(
+        tiny_id=tiny_id,
+        global_id=global_id,
+        address=Address(title=title, city="Amsterdam", postcode="1012AB"),
+        price=Price(amount=price, raw={"secret": 1}),
+        areas=Areas(living=living_area),
+        rooms=Rooms(bedrooms=3, bathrooms_description="1 badkamer"),
+        property_details=PropertyDetails(
+            construction_year=2000,
+            energy_label="A",
+            features={"has_garden": True, "has_balcony": False},
+        ),
+        urls=Urls(full=url),
+        media=Media(photos=tuple(photos)),
+        publication_date=publication_date,
+        raw={"huge": "payload"},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -35,9 +66,11 @@ def test_search_listings_returns_list():
     """search_listings returns a list of dicts with expected keys including photo_urls."""
     from makelaar_mcp.server import search_listings
 
-    mock_listing = make_listing(photos=[225504764, 225504714])
+    mock_listing = make_listing(
+        photos=[MediaItem(id="225504764"), MediaItem(id="225504714")]
+    )
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.search_listing.return_value = [mock_listing]
+        mock_client.search.return_value = [mock_listing]
         result = search_listings(location="amsterdam", price_max=500_000)
 
     assert isinstance(result, list)
@@ -63,29 +96,73 @@ def test_search_listings_returns_list():
     ]
 
 
-def test_search_listings_uses_search_result_field_names():
-    """search_listings handles search-result field names: global_id, detail_url, publish_date."""
+def test_search_listings_reads_real_search_payload():
+    """A raw funda.nl search hit survives pyfunda's parser and our trimming."""
+    from funda.parsing import parse_search_results
+
     from makelaar_mcp.server import search_listings
 
-    mock_listing = make_listing(
-        tiny_id=None,
-        global_id=43362740,
-        url=None,
-        detail_url="/detail/koop/amsterdam/huis-teststraat-1/43362740/",
-        publication_date=None,
-        publish_date="2024-01-15T10:00:00+01:00",
-    )
+    path = "/detail/koop/amsterdam/huis-teststraat-1/43362740/"
+    hit = {
+        "_id": "7654321",
+        "_source": {
+            "offering_type": ["buy"],
+            "object_detail_page_relative_url": path,
+            "address": {
+                "street_name": "Teststraat",
+                "house_number": 1,
+                "city": "Amsterdam",
+            },
+            "price": {"selling_price": [400_000]},
+            "floor_area": [80],
+            "number_of_bedrooms": 3,
+            "energy_label": "A",
+            "thumbnail_id": [225504764],
+            "publish_date": "2024-01-15T10:00:00+01:00",
+        },
+    }
+    listings = parse_search_results({"responses": [{"hits": {"hits": [hit]}}]})
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.search_listing.return_value = [mock_listing]
-        result = search_listings(location="amsterdam")
+        mock_client.search.return_value = listings
+        row = search_listings(location="amsterdam")[0]
 
-    row = result[0]
-    assert row["id"] == 43362740
-    assert (
-        row["url"]
-        == "https://www.funda.nl/detail/koop/amsterdam/huis-teststraat-1/43362740/"
-    )
+    assert row["id"] == "43362740"
+    assert row["title"] == "Teststraat 1"
+    assert row["price_per_m2"] == 5_000
+    assert row["url"] == "https://www.funda.nl" + path
     assert row["publication_date"] == "2024-01-15T10:00:00+01:00"
+    assert row["photo_urls"] == [
+        "https://cloud.funda.nl/valentina_media/225/504/764.jpg"
+    ]
+
+
+def test_search_listings_filters_are_accepted_by_pyfunda():
+    """Our filter names match what pyfunda really accepts."""
+    from funda.search import _Search
+
+    from makelaar_mcp.server import search_listings
+
+    with patch("makelaar_mcp.server._client") as mock_client:
+        mock_client.search.return_value = []
+        search_listings(
+            location="amsterdam",
+            offering_type="rent",
+            price_min=1,
+            price_max=2,
+            area_min=3,
+            area_max=4,
+            object_type=["house"],
+            energy_label=["A"],
+            radius_km=5,
+            sort="price_asc",
+            page=1,
+        )
+        call = mock_client.search.call_args
+    params = _Search.from_filters(*call.args, **call.kwargs).to_params()
+    assert params["offering_type"] == "rent"
+    assert params["price"] == {"rent_price": {"from": 1, "to": 2}}
+    assert params["floor_area"] == {"from": 3, "to": 4}
+    assert params["page"] == {"from": 15}
 
 
 def test_search_listings_photo_urls_empty_when_no_photos():
@@ -94,7 +171,7 @@ def test_search_listings_photo_urls_empty_when_no_photos():
 
     mock_listing = make_listing()  # no photos key
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.search_listing.return_value = [mock_listing]
+        mock_client.search.return_value = [mock_listing]
         result = search_listings(location="amsterdam")
 
     assert result[0]["photo_urls"] == []
@@ -105,13 +182,13 @@ def test_get_listing_includes_photo_urls():
     from makelaar_mcp.server import get_listing
 
     mock_listing = make_listing(
-        photo_urls=[
-            "https://cloud.funda.nl/valentina_media/225/504/764.jpg",
-            "https://cloud.funda.nl/valentina_media/225/504/714.jpg",
+        photos=[
+            MediaItem(url="https://cloud.funda.nl/valentina_media/225/504/764.jpg"),
+            MediaItem(url="https://cloud.funda.nl/valentina_media/225/504/714.jpg"),
         ]
     )
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.return_value = mock_listing
+        mock_client.listing.return_value = mock_listing
         result = get_listing(listing_id=12345678)
 
     assert "photo_urls" in result
@@ -124,16 +201,14 @@ def test_search_listings_lowercases_location():
 
     mock_listing = make_listing()
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.search_listing.return_value = [mock_listing]
+        mock_client.search.return_value = [mock_listing]
         search_listings(location="Amsterdam")
-        call_kwargs = mock_client.search_listing.call_args.kwargs
-        assert call_kwargs["location"] == "amsterdam"
+        assert mock_client.search.call_args.args[0] == "amsterdam"
 
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.search_listing.return_value = [mock_listing]
+        mock_client.search.return_value = [mock_listing]
         search_listings(location=["Amsterdam", "Rotterdam"])
-        call_kwargs = mock_client.search_listing.call_args.kwargs
-        assert call_kwargs["location"] == ["amsterdam", "rotterdam"]
+        assert mock_client.search.call_args.args[0] == ["amsterdam", "rotterdam"]
 
 
 def test_search_listings_error_handling():
@@ -141,7 +216,7 @@ def test_search_listings_error_handling():
     from makelaar_mcp.server import search_listings
 
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.search_listing.side_effect = RuntimeError("network error")
+        mock_client.search.side_effect = RuntimeError("network error")
         result = search_listings(location="amsterdam")
 
     assert isinstance(result, list)
@@ -160,12 +235,12 @@ def test_get_listing_by_id():
 
     mock_listing = make_listing()
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.return_value = mock_listing
+        mock_client.listing.return_value = mock_listing
         result = get_listing(listing_id=12345678)
 
     assert isinstance(result, dict)
     assert result["title"] == "Teststraat 1"
-    mock_client.get_listing.assert_called_once_with(12345678)
+    mock_client.listing.assert_called_once_with(12345678)
 
 
 def test_get_listing_by_url():
@@ -175,11 +250,11 @@ def test_get_listing_by_url():
     url = "https://www.funda.nl/detail/koop/amsterdam/huis-12345678/"
     mock_listing = make_listing()
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.return_value = mock_listing
+        mock_client.listing.return_value = mock_listing
         result = get_listing(listing_id=url)
 
     assert isinstance(result, dict)
-    mock_client.get_listing.assert_called_once_with(url)
+    mock_client.listing.assert_called_once_with(url)
 
 
 def test_get_listing_error_handling():
@@ -187,7 +262,7 @@ def test_get_listing_error_handling():
     from makelaar_mcp.server import get_listing
 
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.side_effect = ValueError("not found")
+        mock_client.listing.side_effect = ValueError("not found")
         result = get_listing(listing_id=99999999)
 
     assert "error" in result
@@ -202,31 +277,23 @@ def test_get_price_history_returns_list():
     """get_price_history returns a list of price-history dicts."""
     from makelaar_mcp.server import get_price_history
 
-    fake_history = [
-        {
-            "date": "15 jan, 2024",
-            "price": 400_000,
-            "human_price": "€400.000",
-            "status": "asking_price",
-            "source": "Funda",
-        },
-        {
-            "date": "1 mrt, 2023",
-            "price": 380_000,
-            "human_price": "€380.000",
-            "status": "asking_price",
-            "source": "Funda",
-        },
-    ]
+    fake_history = PriceHistory(
+        changes=(
+            PriceChange(price=400_000, status="asking_price", raw={"x": 1}),
+            PriceChange(price=380_000, status="asking_price"),
+        )
+    )
     mock_listing = make_listing()
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.return_value = mock_listing
-        mock_client.get_price_history.return_value = fake_history
+        mock_client.listing.return_value = mock_listing
+        mock_client.price_history.return_value = fake_history
         result = get_price_history(listing_id=12345678)
 
     assert isinstance(result, list)
     assert len(result) == 2
     assert result[0]["status"] == "asking_price"
+    assert result[0]["_entry_count"] == 2
+    assert "raw" not in result[0]
 
 
 def test_get_price_history_error_handling():
@@ -234,7 +301,7 @@ def test_get_price_history_error_handling():
     from makelaar_mcp.server import get_price_history
 
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.side_effect = RuntimeError("timeout")
+        mock_client.listing.side_effect = RuntimeError("timeout")
         result = get_price_history(listing_id=12345678)
 
     assert isinstance(result, list)
@@ -258,7 +325,7 @@ def test_compare_listings_returns_comparison():
     )
 
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.side_effect = [listing_a, listing_b]
+        mock_client.listing.side_effect = [listing_a, listing_b]
         result = compare_listings(listing_ids=["11111111", "22222222"])
 
     assert isinstance(result, list)
@@ -286,7 +353,7 @@ def test_compare_listings_error_handling():
     from makelaar_mcp.server import compare_listings
 
     with patch("makelaar_mcp.server._client") as mock_client:
-        mock_client.get_listing.side_effect = RuntimeError("API down")
+        mock_client.listing.side_effect = RuntimeError("API down")
         result = compare_listings(listing_ids=["11111111", "22222222"])
 
     assert isinstance(result, list)
@@ -303,6 +370,7 @@ def test_dutch_mortgage_annuity_basic_keys():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
     )
@@ -330,6 +398,7 @@ def test_dutch_mortgage_annuity_payment_math():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=500_000,
         gross_annual_income=120_000,
         annual_interest_rate_pct=4.5,
@@ -349,6 +418,7 @@ def test_dutch_mortgage_zero_interest():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=300_000,
         gross_annual_income=80_000,
         annual_interest_rate_pct=0.0,
@@ -361,24 +431,26 @@ def test_dutch_mortgage_zero_interest():
 
 
 def test_dutch_mortgage_nhg_eligible():
-    """NHG is eligible when loan ≤ €435,000 and applies premium + rate discount."""
+    """NHG is eligible when loan ≤ €470,000 and applies premium + rate discount."""
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
     )
 
     assert result["nhg_eligible"] is True
-    assert result["nhg_premium"] == round(400_000 * 0.006)
+    assert result["nhg_premium"] == round(400_000 * 0.004)
     assert result["effective_interest_rate_pct"] == pytest.approx(4.5 - 0.3, abs=0.01)
 
 
 def test_dutch_mortgage_nhg_not_eligible():
-    """NHG is not eligible when loan > €435,000."""
+    """NHG is not eligible when loan > €470,000."""
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=500_000,
         gross_annual_income=120_000,
     )
@@ -393,6 +465,7 @@ def test_dutch_mortgage_linear_payments():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=300_000,
         gross_annual_income=80_000,
         mortgage_type="linear",
@@ -416,6 +489,7 @@ def test_dutch_mortgage_tax_benefit():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
         annual_interest_rate_pct=4.5,
@@ -425,15 +499,16 @@ def test_dutch_mortgage_tax_benefit():
     assert result["net_monthly_payment"] < result["gross_monthly_payment"]
     annual_interest = 400_000 * 0.042
     eigenwoningforfait = 400_000 * 0.0035
-    expected_benefit = (annual_interest - eigenwoningforfait) * 0.3697 / 12
+    expected_benefit = (annual_interest - eigenwoningforfait) * 0.3756 / 12
     assert result["monthly_tax_benefit"] == pytest.approx(expected_benefit, abs=1)
 
 
 def test_dutch_mortgage_starter_exemption():
-    """First-time buyer age 18-34, price ≤ €510k: 0% transfer tax."""
+    """First-time buyer age 18-34, price ≤ €555k: 0% transfer tax."""
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
         is_first_time_buyer=True,
@@ -449,6 +524,7 @@ def test_dutch_mortgage_no_starter_exemption():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
         is_first_time_buyer=False,
@@ -463,6 +539,7 @@ def test_dutch_mortgage_max_mortgage_basic():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
     )
@@ -476,6 +553,7 @@ def test_dutch_mortgage_max_mortgage_with_partner():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price=600_000,
         gross_annual_income=80_000,
         partner_income=60_000,
@@ -490,11 +568,13 @@ def test_dutch_mortgage_student_debt_reduces_max():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result_no_debt = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
         student_debt=0,
     )
     result_with_debt = calculate_dutch_mortgage(
+        tax_year=2026,
         price=400_000,
         gross_annual_income=80_000,
         student_debt=30_000,
@@ -532,10 +612,11 @@ def test_total_cost_basic_keys():
 
 
 def test_total_cost_starter_zero_transfer_tax():
-    """First-time buyer age 18-34, price ≤ €510k: 0% transfer tax."""
+    """First-time buyer age 18-34, price ≤ €555k: 0% transfer tax."""
     from makelaar_mcp.server import calculate_total_cost
 
     result = calculate_total_cost(
+        tax_year=2026,
         purchase_price=400_000,
         is_first_time_buyer=True,
         buyer_age=28,
@@ -546,16 +627,17 @@ def test_total_cost_starter_zero_transfer_tax():
 
 
 def test_total_cost_investor_transfer_tax():
-    """Investor pays 10.4% transfer tax."""
+    """Investor pays 8% (2026) transfer tax."""
     from makelaar_mcp.server import calculate_total_cost
 
     result = calculate_total_cost(
+        tax_year=2026,
         purchase_price=400_000,
         is_investor=True,
     )
 
     transfer_tax = next(c for c in result["costs"] if "transfer" in c["item"].lower())
-    assert transfer_tax["amount"] == round(400_000 * 0.104)  # €41,600
+    assert transfer_tax["amount"] == round(400_000 * 0.08)  # €32,000
 
 
 def test_total_cost_with_nhg():
@@ -563,13 +645,14 @@ def test_total_cost_with_nhg():
     from makelaar_mcp.server import calculate_total_cost
 
     result = calculate_total_cost(
+        tax_year=2026,
         purchase_price=400_000,
         use_nhg=True,
         mortgage_amount=400_000,
     )
 
     nhg = next(c for c in result["costs"] if "nhg" in c["item"].lower())
-    assert nhg["amount"] == round(400_000 * 0.006)  # €2,400
+    assert nhg["amount"] == round(400_000 * 0.004)  # €1,600
 
 
 def test_total_cost_without_nhg():
@@ -587,7 +670,7 @@ def test_total_cost_with_buyer_agent():
     from makelaar_mcp.server import calculate_total_cost
 
     result_without = calculate_total_cost(
-        purchase_price=400_000, include_buyer_agent=False
+        tax_year=2026, purchase_price=400_000, include_buyer_agent=False
     )
     result_with = calculate_total_cost(purchase_price=400_000, include_buyer_agent=True)
 
@@ -620,6 +703,7 @@ def test_dutch_mortgage_error_handling():
     from makelaar_mcp.server import calculate_dutch_mortgage
 
     result = calculate_dutch_mortgage(
+        tax_year=2026,
         price="not a number",  # type: ignore
         gross_annual_income=80_000,
     )
@@ -632,3 +716,91 @@ def test_total_cost_error_handling():
 
     result = calculate_total_cost(purchase_price="not a number")  # type: ignore
     assert "error" in result
+
+
+def test_rules_follow_tax_year():
+    """2027 limits apply to a 2027 transfer, and unknown years are reported."""
+    from makelaar_mcp.server import calculate_dutch_mortgage, calculate_total_cost
+
+    kwargs = {
+        "price": 490_000,
+        "gross_annual_income": 110_000,
+        "is_first_time_buyer": True,
+        "buyer_age": 30,
+    }
+    assert calculate_dutch_mortgage(**kwargs, tax_year=2026)["nhg_eligible"] is False
+    result = calculate_dutch_mortgage(**kwargs, tax_year=2027)
+    assert result["nhg_eligible"] is True
+    assert result["tax_deduction_rate"] == 0.3802
+    assert calculate_dutch_mortgage(**kwargs, tax_year=2040)["rules_year"] == 2027
+
+    starter = {"purchase_price": 600_000, "is_first_time_buyer": True, "buyer_age": 30}
+    assert calculate_total_cost(**starter, tax_year=2026)["costs"][0]["amount"] > 0
+    assert calculate_total_cost(**starter, tax_year=2027)["costs"][0]["amount"] == 0
+
+
+def test_first_bracket_income_gets_lower_deduction():
+    from makelaar_mcp.server import calculate_dutch_mortgage
+
+    result = calculate_dutch_mortgage(
+        price=150_000, gross_annual_income=35_000, tax_year=2026
+    )
+    assert result["tax_deduction_rate"] == 0.3575
+
+
+def test_get_listing_drops_raw_payloads():
+    from makelaar_mcp.server import get_listing
+
+    with patch("makelaar_mcp.server._client") as mock_client:
+        mock_client.listing.return_value = make_listing()
+        result = get_listing(listing_id=12345678)
+
+    assert "raw" not in str(result)
+    assert "secret" not in str(result)
+    assert result["features"] == ["has_garden"]
+    assert result["year_built"] == 2000
+
+
+def test_listing_cache_avoids_refetch_and_stays_bounded():
+    from makelaar_mcp import server
+
+    with patch("makelaar_mcp.server._client") as mock_client:
+        mock_client.listing.return_value = make_listing()
+        mock_client.price_history.return_value = PriceHistory()
+        server.get_listing(listing_id=12345678)
+        server.get_price_history(listing_id="12345678")
+        assert mock_client.listing.call_count == 1
+        for i in range(40):
+            server.get_listing(listing_id=20_000_000 + i)
+    assert len(server._cache) == server._CACHE_SIZE
+
+
+def test_slow_tool_does_not_block_event_loop():
+    """The loop keeps running (health checks) while funda.nl is slow."""
+    from makelaar_mcp import server
+
+    release = threading.Event()
+
+    async def scenario():
+        with patch("makelaar_mcp.server._client") as mock_client:
+            mock_client.listing.side_effect = lambda _: (
+                release.wait(5) and make_listing()
+            )
+            call = asyncio.create_task(
+                server.mcp.call_tool("get_listing", {"listing_id": 12345678})
+            )
+            await asyncio.sleep(0.2)
+            assert not call.done()
+            release.set()
+            await call
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_tool_schemas_survive_thread_wrapper():
+    from makelaar_mcp import server
+
+    tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+    assert len(tools) == 6
+    assert "price_max" in tools["search_listings"].inputSchema["properties"]
+    assert "ALWAYS call this tool" in tools["get_listing"].description

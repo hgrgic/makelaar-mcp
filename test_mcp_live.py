@@ -197,14 +197,14 @@ TEST_CASES: list[dict] = [
             "- €100,000 gross annual income\n"
             "- 3.8% annual interest\n"
             "- 25 year term\n"
-            "- Not first-time buyer\n\n"
+            "- Not first-time buyer\n- tax_year 2026\n\n"
             "Now manually verify the tool's output:\n"
             "1. Loan amount should be €500,000 (100% LTV in NL)\n"
-            "2. NHG: 500k > 435k limit, so NOT eligible, effective rate = 3.8%\n"
+            "2. NHG: 500k > 470k limit, so NOT eligible, effective rate = 3.8%\n"
             "3. Monthly rate = 3.8/100/12\n"
             "4. n = 300 months\n"
             "5. Gross monthly payment via annuity formula\n"
-            "6. Tax benefit: (500k × 0.038 - 500k × 0.0035) × 0.3697 / 12\n"
+            "6. Tax benefit: (500k × 0.038 - 500k × 0.0035) × 0.3756 / 12\n"
             "7. Net monthly payment = gross - tax benefit\n"
             "8. Max mortgage = 100k × 4.5 = €450,000\n\n"
             "Does the tool's output match your manual calculation? Show both."
@@ -213,7 +213,7 @@ TEST_CASES: list[dict] = [
             "1. The tool's output values must be shown (loan_amount, gross_monthly_payment, etc).\n"
             "2. A manual calculation must be performed step by step.\n"
             "3. The tool output must be compared against the manual calculation.\n"
-            "4. NHG must be reported as NOT eligible (500k > 435k).\n"
+            "4. NHG must be reported as NOT eligible (500k > 470k).\n"
             "5. Any discrepancies must be flagged — OR explicit confirmation that values match."
         ),
     },
@@ -223,11 +223,11 @@ TEST_CASES: list[dict] = [
     {
         "name": "dutch_mortgage_nhg_eligibility",
         "prompt": (
-            "Calculate a Dutch mortgage for TWO properties:\n"
+            "Calculate a Dutch mortgage for TWO properties, with tax_year 2026:\n"
             "1. €400,000 property, €80,000 gross annual income\n"
             "2. €500,000 property, €100,000 gross annual income\n\n"
             "For each, report: Is NHG eligible? What is the NHG premium? "
-            "What is the effective interest rate? The NHG limit is €435,000 — "
+            "What is the effective interest rate? The 2026 NHG limit is €470,000 — "
             "property 1 should qualify and property 2 should NOT. Verify this."
         ),
         "criteria": (
@@ -242,21 +242,21 @@ TEST_CASES: list[dict] = [
         "name": "dutch_mortgage_tax_benefit_math",
         "prompt": (
             "Calculate a Dutch mortgage for a €400,000 property with €80,000 "
-            "gross annual income at 4.5% interest, 30 year term.\n\n"
+            "gross annual income at 4.5% interest, 30 year term, tax_year 2026.\n\n"
             "Now manually verify the hypotheekrenteaftrek (mortgage interest "
             "deduction) calculation:\n"
-            "1. NHG applies (400k < 435k), so effective rate = 4.5% - 0.3% = 4.2%\n"
+            "1. NHG applies (400k < 470k), so effective rate = 4.5% - 0.3% = 4.2%\n"
             "2. Annual interest year 1 = €400,000 × 0.042 = €16,800\n"
             "3. Eigenwoningforfait = WOZ × 0.0035 = €400,000 × 0.0035 = €1,400\n"
             "4. Taxable benefit = €16,800 - €1,400 = €15,400\n"
-            "5. Monthly tax benefit = €15,400 × 0.3697 / 12 = ?\n"
+            "5. Monthly tax benefit = €15,400 × 0.3756 / 12 = ?\n"
             "6. Net monthly payment = gross - tax benefit\n\n"
             "Show the tool output AND your manual calculation. Do they match?"
         ),
         "criteria": (
             "1. The tool's gross_monthly_payment, monthly_tax_benefit, and net_monthly_payment must be shown.\n"
             "2. The manual calculation must follow the 6 steps with actual numbers.\n"
-            "3. The tax benefit must approximately match ~€474/month.\n"
+            "3. The tax benefit must approximately match ~€482/month.\n"
             "4. Net payment must equal gross payment minus tax benefit.\n"
             "5. The response must confirm whether tool output matches manual calc."
         ),
@@ -283,7 +283,7 @@ TEST_CASES: list[dict] = [
     {
         "name": "dutch_mortgage_starter_exemption",
         "prompt": (
-            "Calculate Dutch mortgage for a €450,000 property for THREE buyers:\n"
+            "Calculate Dutch mortgage for a €450,000 property in tax_year 2026 for THREE buyers:\n"
             "1. First-time buyer, age 28, €70,000 income\n"
             "2. First-time buyer, age 36, €70,000 income\n"
             "3. Non-first-time buyer, age 28, €70,000 income\n\n"
@@ -354,11 +354,11 @@ TEST_CASES: list[dict] = [
     {
         "name": "total_cost_starter_vs_investor",
         "prompt": (
-            "Calculate total costs for the SAME €400,000 property for THREE buyers:\n"
+            "Calculate total costs for the SAME €400,000 property in tax_year 2026 for THREE buyers:\n"
             "1. First-time buyer, age 28 (startersvrijstelling)\n"
             "2. Regular buyer (not first-time)\n"
             "3. Investor (investment property)\n\n"
-            "The transfer tax rates should be 0%, 2%, and 10.4% respectively. "
+            "The transfer tax rates should be 0%, 2%, and 8% respectively. "
             "Show each buyer's total costs side by side. How much does the "
             "investor pay MORE than the starter?"
         ),
@@ -366,8 +366,8 @@ TEST_CASES: list[dict] = [
             "1. Results from three total cost calculations must be shown.\n"
             "2. Starter transfer tax must be €0 (0%).\n"
             "3. Regular buyer transfer tax must be €8,000 (2%).\n"
-            "4. Investor transfer tax must be €41,600 (10.4%).\n"
-            "5. The difference between investor and starter total costs must be shown (~€41,600)."
+            "4. Investor transfer tax must be €32,000 (8%).\n"
+            "5. The difference between investor and starter total costs must be shown (~€32,000)."
         ),
     },
     {
@@ -377,13 +377,13 @@ TEST_CASES: list[dict] = [
             "- First-time buyer, age 25\n"
             "- NHG (mortgage amount €350,000)\n"
             "- Include buyer's agent\n\n"
-            "Show every cost item. NHG premium should be €2,100. "
+            "Show every cost item. NHG premium should be €1,400. "
             "Buyer's agent should be €5,250. Transfer tax should be €0."
         ),
         "criteria": (
             "1. Total cost results with all options enabled must be shown.\n"
             "2. Transfer tax must be €0 (starter exemption).\n"
-            "3. NHG premium must be €2,100 (0.6% of €350,000).\n"
+            "3. NHG premium must be €1,400 (0.4% of €350,000).\n"
             "4. Buyer's agent must be €5,250 (1.5% of €350,000).\n"
             "5. Total cash needed must be the correct sum of all items."
         ),
