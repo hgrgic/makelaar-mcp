@@ -77,7 +77,7 @@ Side-by-side comparison of 2–10 properties: price, area, price/m², bedrooms, 
 Dutch-specific mortgage calculator covering:
 - **Annuity & linear** mortgage types
 - **NHG** (Nationale Hypotheek Garantie) — eligibility, premium, interest discount
-- **Hypotheekrenteaftrek** — mortgage interest deduction (36.97%) minus eigenwoningforfait
+- **Hypotheekrenteaftrek** — mortgage interest deduction (37.56% in 2026, 38.02% in 2027) minus eigenwoningforfait
 - **Startersvrijstelling** — 0% transfer tax for first-time buyers age 18–34
 - **NIBUD max mortgage** — income-based borrowing limit with partner income and student debt
 
@@ -87,16 +87,32 @@ Itemized breakdown of bijkomende kosten (additional buying costs):
 
 | Cost | Typical amount |
 |------|---------------|
-| Overdrachtsbelasting (transfer tax) | 0% / 2% / 10.4% |
+| Overdrachtsbelasting (transfer tax) | 0% / 2% / 8% (7% from 2027) |
 | Notariskosten (notary) | €1,500 – €2,500 |
 | Taxatiekosten (appraisal) | ~€600 |
 | Hypotheekadviseur (mortgage advisor) | ~€2,500 |
 | Bankgarantie (bank guarantee) | ~€500 |
 | Kadaster (land registry) | ~€150 |
-| NHG premium (optional) | 0.6% of mortgage |
+| NHG premium (optional) | 0.4% of mortgage |
 | Aankoopmakelaar (optional) | ~1.5% of price |
 
 These costs must come from savings — you can't borrow them.
+
+---
+
+## Run it as a remote server
+
+```bash
+docker build -t makelaar-mcp .
+docker run -p 3000:3000 -e MCP_AUTH_TOKEN="$(openssl rand -hex 32)" makelaar-mcp
+```
+
+| Variable | Purpose |
+|------|---------------|
+| `MCP_AUTH_TOKEN` | Required. Clients send `Authorization: Bearer <token>`. |
+| `MCP_ALLOWED_HOSTS` | Comma-separated `Host` values to accept, such as `mcp.example.com`. Defaults to localhost. |
+
+The MCP endpoint is `/mcp`. `/healthz` needs no token.
 
 ---
 

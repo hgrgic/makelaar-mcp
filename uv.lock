@@ -316,27 +316,29 @@ wheels = [
 
 [[package]]
 name = "makelaar-mcp"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
-    { name = "mcp", extra = ["cli"] },
+    { name = "mcp" },
     { name = "pyfunda" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "mcp", extra = ["cli"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "mcp", extras = ["cli"], specifier = ">=1.0" },
-    { name = "pyfunda" },
+    { name = "mcp", specifier = ">=1.26,<2" },
+    { name = "pyfunda", specifier = ">=3.1.5,<4" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "mcp", extras = ["cli"], specifier = ">=1.26,<2" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.15.5" },
 ]
@@ -548,16 +550,16 @@ wheels = [
 
 [[package]]
 name = "pyfunda"
-version = "2.6.0"
+version = "3.1.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "curl-cffi" },
     { name = "tls-client" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4f/f9/77eeda493ffa895c5d9104f592be04f310c4c2a7dad9e3660e3cad1c94c4/pyfunda-2.6.0.tar.gz", hash = "sha256:02dd0bf2ae0a35156f56336b0fe4a70625d6bce22b9409d4e356a2c7367880bb", size = 42327 }
+sdist = { url = "https://files.pythonhosted.org/packages/06/41/a423d9c213ab35eb906af5dcdf774ed351c9feb719301529d12c5810984f/pyfunda-3.1.5.tar.gz", hash = "sha256:a458e04d39cb16b988a7bd7fe93ff7ace6a38591edb392322fb87a441e958e1d" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/eb/7a/9cb581c06f08b95c9f615796a7ee5f921855edfa676181ef62af8662b0f9/pyfunda-2.6.0-py3-none-any.whl", hash = "sha256:34f1e18b5b2ab9396f0cc06ed643ea50cd19ccb4a9aa7108601b5c926a5430fb", size = 31942 },
+    { url = "https://files.pythonhosted.org/packages/fc/2f/1885fbd690b52545eed750facddfeb762af3654ab39096c955ee0038c372/pyfunda-3.1.5-py3-none-any.whl", hash = "sha256:373a37e0bb6dce6909fb35d4b9b19ea39f9ab43eb5de6a916bed6f251e152f16" },
 ]
 
 [[package]]
